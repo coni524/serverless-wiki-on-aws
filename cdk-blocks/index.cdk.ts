@@ -18,11 +18,13 @@ import {
   ssoCallbackOriginsFromConfig,
   ssoIdpEntries,
   ssoLogicalSuffix,
+  ssoAppClientSecretName,
   ssoProvidersJson,
   ssoSecretName,
 } from './sso-config.js';
 import { loadEntryGuardConfig } from './entry-guard-config.js';
 import { createFrontDoorWebAcl, lockApiToFrontDoor } from './entry-guard.js';
+import { addBackendMonitoring } from './monitoring.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -56,6 +58,12 @@ if (!account || !region) {
 const ssoEntries = ssoIdpEntries({ sandbox: sandboxMode });
 if (ssoEntries.length > 0) {
   process.env.SSO_PROVIDERS = ssoProvidersJson(ssoEntries);
+} else {
+  // With no entries, nothing the deploy scripts resolve is in play, so values
+  // left in the shell are dropped: the runtime's fallback would otherwise read
+  // a stray `SSO_ISSUER_URL` as one provider and declare a billed `Secret` for
+  // an IdP the file does not name.
+  for (const name of ['SSO_PROVIDERS', 'SSO_ISSUER_URL', 'SSO_CLIENT_IDS']) delete process.env[name];
 }
 
 // ─── Entry guard: who may reach the front door ───────────────────────────────
@@ -223,9 +231,10 @@ if (modelId !== undefined && modelId !== '') {
 //
 // The federation clients' ids are here too (`SSO_CLIENT_IDS`): the block takes
 // a client id as a plain string when the provider is declared, and an id is not
-// a secret. The clients' secrets are not here. They live in SSM as
-// `AppSetting`s the runtime resolves, so rotating one is a parameter write
-// rather than a deploy.
+// a secret. The clients' secrets are not here. They live in Secrets Manager
+// as `Secret`s the runtime resolves (`federation.ts`). A new value reaches
+// execution environments that start after it is written; one that already
+// read the old value keeps it for as long as it lives.
 for (const name of [
   'SSO_ISSUER_URL',
   'SSO_PROVIDERS',
@@ -335,8 +344,8 @@ const mcpDomain = userPool.addDomain('McpSignInDomain', {
 // `SSO_ISSUER_URL` above. The one secret — the IdP's client secret — never
 // touches the template: CloudFormation resolves it at deploy through a
 // dynamic reference, so the operator writes it once and no file ever carries
-// it. Secrets Manager, not the `ssm-secure` reference every other secret here
-// uses, because CloudFormation only honours `ssm-secure` on a short list of
+// it. Secrets Manager, not an `ssm-secure` reference, because CloudFormation
+// only honours `ssm-secure` on a short list of
 // resources that does not include `UserPoolIdentityProvider` — it would store
 // the literal `{{resolve:...}}` text as the client secret and fail only at
 // sign-in. A `secretsmanager` reference works in any property, at the cost of
@@ -357,10 +366,10 @@ const ssoRegistrations = ssoEntries.map((entry) => {
     // pick once.
     name: entry.registrationName,
     clientId: entry.clientId,
-    // The secret name matches the AppSetting naming convention
-    // (`<stack>-sl-wiki-…`) so the operator finds all of a stack's SSO secrets
-    // by one prefix. Not an AppSetting itself: the runtime never reads it,
-    // only CloudFormation does.
+    // The secret name shares the `<stack>-sl-wiki-` prefix of the app client
+    // secrets `federation.ts` declares, so the operator finds all of a stack's
+    // SSO secrets by one prefix. Not a `Secret` block itself: the operator
+    // creates it, and only CloudFormation reads it, never the runtime.
     clientSecret: `{{resolve:secretsmanager:${ssoSecretName(entry, stackName)}}}`,
     issuerUrl: entry.issuerUrl,
     scopes: entry.scopes,
@@ -381,8 +390,7 @@ const ssoRegistrations = ssoEntries.map((entry) => {
   // public clients with no PKCE, and the block is a server-side caller that
   // can hold a secret — the deploy script reads the client's id back from the
   // stack outputs (`SSO_CLIENT_IDS`) and its generated secret from Cognito,
-  // which it stores as the entry's `sso-client-secret*` AppSetting the runtime
-  // resolves.
+  // which it writes into the entry's `Secret` the runtime resolves.
   //
   // `supportedIdentityProviders` names only this entry's IdP, deliberately
   // omitting `COGNITO`: password accounts keep signing in through the app's
@@ -433,6 +441,29 @@ const ssoRegistrations = ssoEntries.map((entry) => {
   client.node.addDependency(idp);
   return { entry, idp, client, suffix };
 });
+
+// The deploy script writes each federation app client's secret to the name
+// `ssoAppClientSecretName` derives, while `federation.ts` leaves the name to
+// the block's default. Checked here, against what the stack actually creates,
+// so that a block update which changed the default fails this synth rather
+// than letting the deploy write a secret the runtime never reads.
+const secretNames = new Set(
+  blocksStack.node
+    .findAll()
+    .filter(
+      (node): node is cdk.CfnResource =>
+        cdk.CfnResource.isCfnResource(node) && node.cfnResourceType === 'AWS::SecretsManager::Secret',
+    )
+    .map((secret) => (secret as cdk.aws_secretsmanager.CfnSecret).name),
+);
+for (const { entry } of ssoRegistrations) {
+  const name = ssoAppClientSecretName({ name: entry.providerName, primary: entry.primary }, stackName);
+  if (!secretNames.has(name)) {
+    throw new Error(
+      `Expected a Secrets Manager secret named ${name} for the ${entry.providerName} federation app client, found none.`,
+    );
+  }
+}
 
 /**
  * The origins whose `/cdk-blocks/auth/callback` the pool may redirect back to.
@@ -504,8 +535,8 @@ const mcpClient = userPool.addClient('McpClient', {
       `http://localhost:${MCP_CALLBACK_PORT}/callback`,
       `http://127.0.0.1:${MCP_CALLBACK_PORT}/callback`,
       // claude.ai's custom connectors, registered as "Use your own OAuth
-      // client" with this client's id and no secret (Cognito offers neither
-      // dynamic client registration nor client id metadata documents).
+      // client" with this client's id and no secret. Cognito's dynamic client
+      // registration and client id metadata documents are not turned on.
       'https://claude.ai/api/mcp/auth_callback',
     ],
   },
@@ -609,7 +640,7 @@ new cdk.CfnOutput(blocksStack, 'UserPoolIssuerUrl', {
 for (const { entry, client, suffix } of ssoRegistrations) {
   new cdk.CfnOutput(blocksStack, `SsoAuthClientId${suffix}`, {
     value: client.userPoolClientId,
-    description: `Federation app client (${entry.providerName}) — the deploy script stores its credentials as AppSettings`,
+    description: `Federation app client (${entry.providerName}) — the deploy script stores its secret in Secrets Manager`,
   });
 }
 if (ssoRegistrations.length > 0) {
@@ -642,4 +673,16 @@ if (!sandboxMode) {
   // and the subscription outlives later deploys of the unchanged topic. The
   // synth keeps warning that the topic has no subscriber, as the block cannot
   // see one made out of band.
+  //
+  // The block also creates a topic in this region, with no alarm of its own on
+  // it. The backend's alarms and the Bedrock budget go there (see
+  // `monitoring.ts`); it is subscribed out of band too, from the topic ARN the
+  // block outputs as `HostingMonitoringTopicArn…`.
+  const regionalTopics = (hosting.monitoring?.alarmTopics ?? []).filter(
+    (topic) => cdk.Stack.of(topic) === blocksStack,
+  );
+  if (regionalTopics.length !== 1) {
+    throw new Error(`Expected exactly one Hosting alarm topic in the stack's region, found ${regionalTopics.length}.`);
+  }
+  addBackendMonitoring(blocksStack, { topic: regionalTopics[0]! });
 }

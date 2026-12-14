@@ -16,7 +16,8 @@ import {
   ssoLogicalSuffix,
   ssoProvidersJson,
   ssoSecretName,
-  ssoSettingIds,
+  ssoAppClientSecretId,
+  ssoAppClientSecretName,
 } from '../../cdk-blocks/sso-config.js';
 
 beforeEach(() => {
@@ -108,21 +109,22 @@ test('more entries than the supported maximum are refused', () => {
   assert.throws(() => parseSsoConfig({ idps: many }));
 });
 
-test('the primary entry keeps the historical secret, setting and output names', () => {
+test('the primary entry keeps the historical IdP secret and output names, and the app client secrets follow the same scheme', () => {
   const [primary, second] = parseSsoConfig({ idps: [entra, onelogin] }).entries;
   assert.strictEqual(ssoSecretName(primary!, 'stack'), 'stack-sl-wiki-sso-idp-client-secret');
   assert.strictEqual(
     ssoSecretName(second!, 'stack'),
     'stack-sl-wiki-sso-idp-onelogin-client-secret',
   );
-  assert.deepStrictEqual(ssoSettingIds({ name: 'sso', primary: true }), {
-    clientId: 'sso-client-id',
-    clientSecret: 'sso-client-secret',
-  });
-  assert.deepStrictEqual(ssoSettingIds({ name: 'onelogin', primary: false }), {
-    clientId: 'sso-client-id-onelogin',
-    clientSecret: 'sso-client-secret-onelogin',
-  });
+  assert.strictEqual(ssoAppClientSecretId({ name: 'sso', primary: true }), 'sso-app-client-secret');
+  assert.strictEqual(
+    ssoAppClientSecretId({ name: 'onelogin', primary: false }),
+    'sso-app-client-secret-onelogin',
+  );
+  assert.strictEqual(
+    ssoAppClientSecretName({ name: 'onelogin', primary: false }, 'stack'),
+    'stack-sl-wiki-sso-app-client-secret-onelogin',
+  );
   assert.strictEqual(ssoLogicalSuffix(primary!), '');
   assert.strictEqual(ssoLogicalSuffix(second!), 'Onelogin');
 });

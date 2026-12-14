@@ -31,7 +31,7 @@ if (ssoConfigured({ sandbox: true })) {
   if (!resolved) {
     console.log(
       '🔗 sso.config.json names identity providers, but this sandbox stack does not carry ' +
-        'the SSO surface yet. This run creates it; stop the sandbox once it is up and run ' +
+        'the SSO surface, or its client secrets, yet. This run creates them; stop the sandbox once it is up and run ' +
         '`pnpm run sandbox` again to activate federated sign-in.',
     );
   }

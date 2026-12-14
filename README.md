@@ -24,7 +24,7 @@
 ![How it fits together: the browser UI and AI clients over MCP both pass one permission check, then reach Lambda, DynamoDB, S3, S3 Vectors, Bedrock and Cognito in your own AWS account](assets/readme/how-it-fits.svg)
 
 The browser UI, the Amazon Bedrock assistant, and MCP clients read and write the same pages through the same space permission check, resolved in the API layer on every request.
-Everything runs and stores its data inside the operator's own AWS account, and there are no always-on, always-billing resources.
+Everything runs and stores its data inside the operator's own AWS account. Compute is billed per request, and the fixed charges of an idle wiki come to about USD 3 a month ([what it costs when idle](#what-it-costs-when-idle)).
 The deployed stack is Lambda, API Gateway, DynamoDB, S3, S3 Vectors, CloudFront, Cognito, SQS, and Bedrock, including a Bedrock AgentCore Runtime that runs the AI assistant.
 
 The full diagram, with every service and arrow, is under [Reference](#reference).
@@ -113,6 +113,37 @@ pnpm run deploy
 
 The first deploy runs twice, and `pnpm run deploy` runs the second pass itself: it sets the CloudFront address created by the first pass into the Lambda's environment variables. Once the address exists, a deploy runs once.
 
+#### What it costs when idle
+
+Monthly charges that do not depend on traffic, at us-east-1 / ap-northeast-1 list prices:
+
+| Item | Per month | Created |
+|---|---|---|
+| KMS keys of the two alarm topics (one in the stack's region, one in us-east-1 for the CloudFront alarm; one key in all when the stack itself is in us-east-1) | USD 2.00 (USD 1.00 in us-east-1) | Always |
+| Secrets Manager: the session-cookie and WebSocket signing keys | USD 0.40 each: 2, or 3 with SSO | Always |
+| CloudWatch alarms (7) | USD 0.10 each past the account's 10 free alarms | Always |
+| AWS WAF web ACL and the secret that locks the API to CloudFront | About USD 7.00 until 2027-01-31 (the web ACL at USD 5.00 and two rules at USD 1.00 each), about USD 7.30 from 2027-02-01; + USD 0.40 | Only with the entry guard ("Restrict who can reach the Wiki" below) |
+| Secrets Manager: per external IdP, its client secret and the secret of the pool's app client for it | USD 0.40 each: 2 per IdP | Only with SSO |
+
+That is about USD 2.80 a month by default (USD 1.80 with the stack in us-east-1). With the entry guard it is about USD 10.20 until 2027-01-31 and about USD 10.50 from 2027-02-01. An account that has already used its 10 free alarms pays USD 0.70 more. Lambda, API Gateway, DynamoDB, S3, S3 Vectors, SQS, CloudFront, Cognito, Bedrock and the AgentCore Runtime are billed by use and storage, which is close to zero with no traffic.
+
+Bedrock is the charge that grows with use. An AWS Budgets budget notifies the alarm topic when this account's monthly spend on Amazon Bedrock and Amazon Bedrock AgentCore passes USD 8, or is forecast to pass USD 10 (`BEDROCK_MONTHLY_BUDGET_USD` in `cdk-blocks/monitoring.ts`). Anthropic models on Bedrock are billed under their own service names and are not in the budget.
+
+#### Alarms
+
+The deploy creates alarms on CloudFront 5xx, the handler's errors and throttles, RPC methods that fail with a server error, the background jobs' dead-letter queues, and pages that could not be queued for the search index. A dead-letter queue alarm stays in alarm while a message waits there, so a second failed job does not notify again until the queue is emptied. They notify two SNS topics, which the deploy leaves without a subscriber so that no address is written into the code. Subscribe once after the first deploy; the subscriptions survive later deploys:
+
+```bash
+# The topic in the stack's region (backend alarms and the Bedrock budget)
+aws cloudformation describe-stacks --stack-name <stack-name> \
+  --query "Stacks[0].Outputs[?starts_with(OutputKey, 'HostingMonitoringTopicArn')].OutputValue" --output text
+# The topic in us-east-1 (the CloudFront alarm)
+aws cloudformation describe-stacks --region us-east-1 --stack-name <stack-name>-CfMonitoring-<id> \
+  --query "Stacks[0].Outputs[?OutputKey=='MonitoringTopicArnUsEast1'].OutputValue" --output text
+
+aws sns subscribe --topic-arn <arn> --protocol email --notification-endpoint <address>   # add --region us-east-1 for the second
+```
+
 <details>
 <summary><b>Create the first account and administrator</b></summary>
 
@@ -196,9 +227,11 @@ The IdP entries live in a config file, `sso.config.json`, at the repository root
 
 5. In the admin screens, open a role group and fill in "Mapping to external IdP groups" with rows naming which IdP and the group's identifier as it appears in the claim (for Entra that is the group's object ID, not its display name; for OneLogin, the role's name).
 
-More than one IdP can be registered: add entries to the `idps` array (the array order sets the button order; `name` identifies the IdP). The pool gets a registration and app client per IdP, and the sign-in screen draws one button per IdP.
+More than one IdP can be registered: add entries to the `idps` array (the array order sets the button order; `name` identifies the IdP). The pool gets a registration and app client per IdP, and the sign-in screen draws one button per IdP. The first entry owns the unsuffixed resources (its pool registration, app client and secret), so on a running stack do not reorder the array, and do not remove the first entry while later ones stay: the removal guard below compares names only and does not catch either.
 
 Removing an entry from the file is guarded: the deploy script compares the file against the pool's registrations and stops if one would disappear, so an editing mistake cannot break federated sign-in. Confirm a deliberate removal with `SSO_REMOVE=<name>` (a rename counts as removing the old name), or `SSO_REMOVE=true` to remove them all.
+
+Upgrading a stack that already has an IdP registered, from a version that kept the app client secret in SSM Parameter Store: the deploy runs two passes by itself, and federated sign-in fails from the first pass until up to about five minutes after the second. Password sign-in is not affected. Deploy at a quiet hour.
 
 > **Adjust a federated user's permissions at the identity provider.**
 > Every sign-in rewrites that user's role groups to match the IdP's claims, removing any the claims no longer name. An edit made in the wiki's admin screens is undone by their next sign-in, which is why those screens show the assignment read-only.

@@ -24,7 +24,7 @@
 ![しくみ：ブラウザーと MCP 経由の AI はどちらも同じ権限チェックを通り、あなたの AWS アカウントの Lambda、DynamoDB、S3、S3 Vectors、Bedrock、Cognito に届く](assets/readme/how-it-fits.ja.svg)
 
 ブラウザーの画面、Amazon Bedrock の AI アシスタント、MCP（Model Context Protocol、AI クライアントとツールを接続する標準プロトコル）のクライアントは、どれも同じページを読み書きし、API 層がリクエストごとに行う同じ権限判定を通ります。
-動作もデータの保管も運用者の AWS アカウントの中で完結し、常時稼働で常時課金されるリソースはありません。
+動作もデータの保管も運用者の AWS アカウントの中で完結します。計算資源はリクエストの分だけ課金され、使われていないときの固定費は月 3 ドルほどです（[使われていないときの費用](#使われていないときの費用)）。
 デプロイするのは Lambda、API Gateway、DynamoDB、S3、S3 Vectors、CloudFront、Cognito、SQS、Bedrock です。Bedrock には、AI アシスタントを動かす Bedrock AgentCore Runtime を含みます。
 
 すべてのサービスと矢印を描いた構成図は、[詳しい情報](#詳しい情報)にあります。
@@ -114,6 +114,37 @@ pnpm run deploy
 初回のデプロイは 2 回実行され、2 回目は `pnpm run deploy` が自動で行います。
 1 回目で作られる CloudFront のアドレスを、Lambda の環境変数に設定するためです。
 アドレスが既にある場合、デプロイは 1 回で終わります。
+
+#### 使われていないときの費用
+
+利用量に関係なくかかる月額です（us-east-1 と ap-northeast-1 の公開料金）。
+
+| 項目 | 月額 | 作られる条件 |
+|---|---|---|
+| アラームの通知先トピック 2 つの KMS の鍵（スタックのリージョンと、CloudFront のアラーム用の us-east-1。スタック自体が us-east-1 にあるときは鍵 1 つ） | 2.00 ドル（us-east-1 では 1.00 ドル） | 常に |
+| Secrets Manager：セッション Cookie と WebSocket の署名鍵 | 1 件 0.40 ドル。2 件、SSO を使うと 3 件 | 常に |
+| CloudWatch のアラーム（7 本） | アカウントの無料枠 10 本を超えた分が 1 本 0.10 ドル | 常に |
+| AWS WAF の web ACL と、API を CloudFront 経由に限るための秘密の値 | 2027-01-31 までは約 7.00 ドル（web ACL が 5.00 ドル、ルール 2 つが各 1.00 ドル）、2027-02-01 からは約 7.30 ドル。これに 0.40 ドル | 入口の制限（下の「Wiki に届く相手を絞る」）を使うときだけ |
+| Secrets Manager：外部 IdP ごとに、その IdP のクライアントシークレットと、プール側の連携用アプリクライアントのシークレット | 1 件 0.40 ドル。IdP 1 件につき 2 件 | SSO を使うときだけ |
+
+既定の構成で月約 2.80 ドルです（スタックが us-east-1 にあるときは 1.80 ドル）。入口の制限を使うと、2027-01-31 までは月約 10.20 ドル、2027-02-01 からは月約 10.50 ドルです。アラームの無料枠 10 本を使い切っているアカウントでは、0.70 ドルが加わります。Lambda、API Gateway、DynamoDB、S3、S3 Vectors、SQS、CloudFront、Cognito、Bedrock、AgentCore Runtime は利用量と保存量に応じた課金で、アクセスが無ければほぼゼロです。
+
+利用に応じて増えるのは Bedrock です。AWS Budgets の予算が、このアカウントの Amazon Bedrock と Amazon Bedrock AgentCore の月の費用が 8 ドルを超えたとき、または 10 ドルを超える見込みになったときに、アラームの通知先トピックへ知らせます（`cdk-blocks/monitoring.ts` の `BEDROCK_MONTHLY_BUDGET_USD`）。Bedrock 上の Anthropic のモデルは別のサービス名で請求されるため、この予算には入りません。
+
+#### アラーム
+
+デプロイは、CloudFront の 5xx、ハンドラーのエラーとスロットリング、サーバーエラーで失敗した RPC メソッド、バックグラウンドジョブのデッドレターキュー、検索の索引への登録を依頼できなかったページを見張るアラームを作ります。デッドレターキューのアラームは、メッセージが残っているあいだ鳴ったままなので、キューを空にするまで 2 件目の失敗は通知されません。通知先は SNS のトピック 2 つです。コードにメールアドレスを書かないため、デプロイは購読者を登録しません。最初のデプロイの後に一度だけ登録してください。登録はその後のデプロイでも残ります。
+
+```bash
+# スタックのリージョンのトピック（バックエンドのアラームと Bedrock の予算）
+aws cloudformation describe-stacks --stack-name <スタック名> \
+  --query "Stacks[0].Outputs[?starts_with(OutputKey, 'HostingMonitoringTopicArn')].OutputValue" --output text
+# us-east-1 のトピック（CloudFront のアラーム）
+aws cloudformation describe-stacks --region us-east-1 --stack-name <スタック名>-CfMonitoring-<識別子> \
+  --query "Stacks[0].Outputs[?OutputKey=='MonitoringTopicArnUsEast1'].OutputValue" --output text
+
+aws sns subscribe --topic-arn <ARN> --protocol email --notification-endpoint <メールアドレス>   # 2 つ目は --region us-east-1 を付ける
+```
 
 <details>
 <summary><b>最初のアカウントと管理者を作る</b></summary>
@@ -215,9 +246,11 @@ IdP の設定は、リポジトリルートの設定ファイル `sso.config.jso
 
 5. 管理画面の「ロールグループ」を開き、「外部 IdP のグループとの対応」に、どの IdP かと、クレームに載るグループの識別子（Entra ならグループの表示名ではなくオブジェクト ID、OneLogin ならロールの名前）を行で入れます
 
-IdP は複数登録できます。2 件目以降は `idps` 配列にエントリを足します。配列の並び順がサインインボタンの並び順になり、`name` が IdP を識別します。プールには IdP ごとに登録とクライアントの組ができ、サインイン画面には IdP ごとのボタンが並びます。
+IdP は複数登録できます。2 件目以降は `idps` 配列にエントリを足します。配列の並び順がサインインボタンの並び順になり、`name` が IdP を識別します。プールには IdP ごとに登録とクライアントの組ができ、サインイン画面には IdP ごとのボタンが並びます。先頭のエントリは、名前に接尾辞の付かないリソース（プールの登録、アプリクライアント、そのシークレット）を使います。稼働中のスタックでは、配列の順序を入れ替えず、後ろのエントリを残したまま先頭だけを消さないでください。下の削除の確認は名前しか比べないので、どちらも検出しません。
 
 ファイルからエントリを消してデプロイすると、デプロイスクリプトがプールの登録済み IdP と突き合わせ、エラーで停止します（編集ミスで連携サインインが壊れないようにするためです）。削除する意図があるときは `SSO_REMOVE=<名前>` を付けて実行します（改名は旧名の削除として扱います。全削除は `SSO_REMOVE=true` です）。
+
+IdP を登録済みのスタックを、アプリクライアントのシークレットを SSM Parameter Store に置いていた版から更新するとき、デプロイは自動で 2 周します。1 周目から、2 周目が終わった後の最長 5 分ほどまで、連携サインインは失敗します。パスワードのサインインには影響しません。利用の少ない時間に実行してください。
 
 > **フェデレーションの利用者の権限は、IdP 側で調整してください。**
 > サインインのたびに、Wiki はその利用者のロールグループを IdP のクレームどおりに書き換えます（無いものは消します）。

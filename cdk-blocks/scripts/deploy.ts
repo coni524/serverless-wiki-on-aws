@@ -101,7 +101,10 @@ try {
   // typed the command — a step that is remembered until it isn't — this asks
   // the stack that now exists and deploys again. The environment of the
   // Lambda and the assistant's runtime changes, and the user pool gains its
-  // passkey settings, which are bound to the address only now known. The
+  // passkey settings, which are bound to the address only now known. A stack
+  // whose federation app client secrets did not exist yet before this run
+  // (the first deploy after they moved to Secrets Manager) also takes this
+  // pass: the run above created them, and they are filled in below. The
   // conditions can only hold once each: from here on the stack answers on the
   // first ask.
   const needsSecondPass = (wantsResolvedOrigin && originBefore === null) || !ssoBefore;
@@ -116,14 +119,15 @@ try {
     }
     console.log(
       '\n🔁 First pass done: the values below existed only once the run above finished. ' +
-        'Deploying once more to hand them to the Lambda. Later deploys take a single pass.',
+        'Storing them and deploying once more to hand them to the Lambda. Later deploys take a single pass.',
     );
     if (wantsResolvedOrigin && originBefore === null) applyOrigin(hostingOrigin(outputs));
     if (!ssoBefore && !(await resolveSso(stackName, outputs))) {
       throw new Error(
         'sso.config.json names identity providers but the deploy produced no UserPoolIssuerUrl / ' +
-          'SsoAuthClientId outputs, so the federation settings cannot be resolved. The stack ' +
-          'and cdk-blocks/index.cdk.ts disagree — fix that before deploying SSO.',
+          'SsoAuthClientId outputs, or no federation app client secret in Secrets Manager, so the ' +
+          'federation settings cannot be resolved. The stack and cdk-blocks/index.cdk.ts ' +
+          'disagree — fix that before deploying SSO.',
       );
     }
     await runDeploy();

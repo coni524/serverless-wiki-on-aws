@@ -36,11 +36,11 @@
  * authorization path this project is built on — a claim cannot become a second
  * way to be permitted.
  */
-import { AppSetting, Auth, KVStoreErrors, getDeploymentType, stubIdp } from 'aws-cdk-blocks';
+import { Auth, KVStoreErrors, Secret, getDeploymentType, stubIdp } from 'aws-cdk-blocks';
 import type { AuthenticatedUser, BuiltinProvider } from 'aws-cdk-blocks';
 import { ApiError, isBlocksError } from '@aws-cdk-blocks/core';
 
-import { runtimeSsoProviders, ssoSettingIds } from './sso-config.js';
+import { runtimeSsoProviders, ssoAppClientSecretId } from './sso-config.js';
 import { DEPLOYED } from './deployed.js';
 import { putItem, scope, table, valuesOf } from './resources.js';
 import { bumpEpoch } from './epoch.js';
@@ -86,7 +86,7 @@ const ISSUER_URL = (process.env.SSO_ISSUER_URL ?? '').trim().replace(/\/+$/, '')
  * `custom:groups` accordingly. The default stays `groups` for the local stub,
  * which issues its claims directly with no pool in between. It sits in the
  * environment beside the issuer URL because both describe the *shape* of what
- * is being talked to; the credentials are stored settings, and the mapping
+ * is being talked to; the credentials are stored secrets, and the mapping
  * from groups to permissions is the Wiki's own data. Three kinds of
  * configuration, three places, chosen by who owns the answer.
  */
@@ -119,25 +119,6 @@ const SCOPES = (process.env.SSO_SCOPES ?? '')
  * cannot reach synth.
  */
 const USE_STUB = process.env.SSO_STUB === 'true' && !DEPLOYED;
-
-/**
- * The secret of the pool's federation app client, for the primary provider.
- *
- * Not the external IdP's credentials — those are read by the identity provider
- * registration in `index.cdk.ts` and never reach the runtime. What this block
- * authenticates to is the pool's own token endpoint, as the confidential app
- * client the CDK creates for it; the deploy scripts read that client's secret
- * back from Cognito after each deploy and write it here, so no operator ever
- * handles it. A stored setting rather than a deploy-time value because the
- * block resolves it on the first sign-in each execution environment serves,
- * which is what lets the deploy script fill it in after the stack — including
- * the client — already exists.
- *
- * The client's id is not a secret and the block needs it as a plain string
- * when the provider is declared, so it travels with the deploy-time values
- * instead (`SSO_CLIENT_IDS` below).
- */
-export const ssoClientSecret = new AppSetting(scope, 'sso-client-secret', { secret: true });
 
 /**
  * Each provider's federation app client id, by provider name.
@@ -174,17 +155,37 @@ export function parseClientIds(raw: string | undefined): ReadonlyMap<string, str
 const RUNTIME_PROVIDERS = runtimeSsoProviders();
 
 /**
- * Each provider's federation-client secret. The primary entry reads the
- * unconditional setting above (its id predates multi-IdP support); every other
- * provider gets one of its own, named after it, which the deploy script fills
- * the same way.
+ * Each provider's federation app client secret, one `Secret` per provider.
+ *
+ * Not the external IdP's credentials — those are read by the identity provider
+ * registration in `index.cdk.ts` and never reach the runtime. What this block
+ * authenticates to is the pool's own token endpoint, as the confidential app
+ * client the CDK creates for the provider. Leaked, the secret lets its holder
+ * act as that client, so it lives in Secrets Manager, where the blocks place
+ * OAuth client secrets, rather than in an SSM SecureString.
+ *
+ * The deploy script reads each client's secret back from Cognito after the
+ * stack exists and writes it here (`PutSecretValue` on the name
+ * `ssoAppClientSecretName` gives), so no operator ever handles it. The block
+ * reads it on the first sign-in each execution environment serves, which is
+ * what lets the value arrive after the client itself; the runtime only reads
+ * (`allowRuntimeWrite` stays off). Declared only for the providers this
+ * deployment names, since each `Secret` is billed: a deployment with no
+ * external IdP has none.
+ *
+ * Deleted, not retained, when its entry leaves the config. The value is a copy
+ * of what Cognito holds and is written again on every deploy, so nothing is
+ * lost; a retained secret would go on being billed, and would block the same
+ * entry coming back, since its name would already be taken.
+ *
+ * The client's id is not a secret and the block needs it as a plain string
+ * when the provider is declared, so it travels with the deploy-time values
+ * instead (`SSO_CLIENT_IDS` above).
  */
-const secretSettings = new Map(
+const secrets = new Map(
   RUNTIME_PROVIDERS.map((provider) => [
     provider.name,
-    provider.primary
-      ? ssoClientSecret
-      : new AppSetting(scope, ssoSettingIds(provider).clientSecret, { secret: true }),
+    new Secret(scope, ssoAppClientSecretId(provider), { removalPolicy: 'destroy' }),
   ]),
 );
 
@@ -212,11 +213,13 @@ const providers: Record<string, BuiltinProvider> =
             // pool is a matter of registering `http://localhost:3000/...` on
             // the pool's federation app clients, and getting that wrong should
             // fail loudly rather than be papered over by a stub that signs
-            // anybody in.
+            // anybody in. Locally the client secret is read from
+            // `.cdk-blocks/local/data/settings.json`, under the key
+            // `sl-wiki-<the secret's id>`, as a plain string.
             type: 'oidc',
             issuer: ISSUER_URL,
             clientId: CLIENT_IDS.get(provider.name)!,
-            clientSecret: secretSettings.get(provider.name)!,
+            clientSecret: secrets.get(provider.name)!,
             label: provider.label,
             ...(SCOPES.length > 0 ? { scopes: SCOPES } : {}),
           },

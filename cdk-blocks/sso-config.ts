@@ -11,17 +11,17 @@
  * labels, never credentials) into the single variable `SSO_PROVIDERS`, which
  * `index.cdk.ts` forwards into the Lambda's environment.
  *
- * The file replaces the per-deploy `SSO_IDP_*` environment variables
- * (ADR-0032): the entries are recorded where a fresh clone finds them, and
+ * The file replaces the per-deploy `SSO_IDP_*` environment variables: the
+ * entries are recorded where a fresh clone finds them, and
  * "forgot to pass one this time" stopped being a possible mistake. The file
  * is tracked but never published — it carries real issuer URLs and client
  * ids, which is why it must not appear in `scripts/public-allow.txt`. The
  * IdP client secrets stay in Secrets Manager and never enter the file.
  *
  * The first entry plays the part the unnumbered `SSO_IDP_*` block used to:
- * its CDK logical ids, secret name and SSM parameter names predate multi-IdP
- * support and are kept for ever — renaming them would make CloudFormation
- * replace the registration under a running deployment.
+ * its CDK logical ids, IdP secret name and stack output names predate
+ * multi-IdP support and are kept for ever — renaming them would make
+ * CloudFormation replace the registration under a running deployment.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -31,8 +31,8 @@ import { z } from 'zod';
 /** One configured external IdP, with everything synth and deploy need. */
 export interface SsoIdpEntry {
   /**
-   * Whether this is the first entry, whose CDK logical ids, secret name and
-   * SSM parameter names predate multi-IdP support and are kept for ever.
+   * Whether this is the first entry, whose CDK logical ids, IdP secret name
+   * and stack output names predate multi-IdP support and are kept for ever.
    */
   primary: boolean;
   /**
@@ -240,17 +240,23 @@ export function ssoSecretName(entry: SsoIdpEntry, stackName: string): string {
 }
 
 /**
- * The `AppSetting` ids holding this entry's federation-client credentials —
- * the pool-side app client's, not the IdP's. The primary entry keeps the
- * pre-multi-IdP ids for the same reason its secret name never changes.
+ * The id of the `Secret` holding this entry's federation app client secret —
+ * the pool-side app client's, not the IdP's. Named like the IdP secret above:
+ * the primary entry unsuffixed, the rest by provider name.
  */
-export function ssoSettingIds(provider: { name: string; primary: boolean }): {
-  clientId: string;
-  clientSecret: string;
-} {
-  return provider.primary
-    ? { clientId: 'sso-client-id', clientSecret: 'sso-client-secret' }
-    : { clientId: `sso-client-id-${provider.name}`, clientSecret: `sso-client-secret-${provider.name}` };
+export function ssoAppClientSecretId(provider: { name: string; primary: boolean }): string {
+  return provider.primary ? 'sso-app-client-secret' : `sso-app-client-secret-${provider.name}`;
+}
+
+/**
+ * The Secrets Manager name of that `Secret` on a deployed stack: the block's
+ * default, its scoped id `<stack>-<scope>-<id>`. The deploy script writes to
+ * this name, and synth checks that the stack really creates a secret under it
+ * (`index.cdk.ts`), so a block update that changed the rule fails the synth
+ * instead of the deploy writing where the runtime never reads.
+ */
+export function ssoAppClientSecretName(provider: { name: string; primary: boolean }, stackName: string): string {
+  return `${stackName}-sl-wiki-${ssoAppClientSecretId(provider)}`;
 }
 
 /**

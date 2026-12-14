@@ -8,7 +8,7 @@
  * remembered until it isn't, so both deploy scripts resolve them from the
  * stack. The client ids go to the backend as a deploy-time value
  * (`SSO_CLIENT_IDS`), the way the issuer URL does; the secrets are stored where
- * the runtime reads them (the `sso-client-secret*` AppSettings in SSM). Shared
+ * the runtime reads them (one `Secret` per entry, in Secrets Manager). Shared
  * between `deploy.ts` and `sandbox.ts` because the two stacks differ only in
  * name.
  */
@@ -18,9 +18,9 @@ import {
   DescribeUserPoolClientCommand,
   ListIdentityProvidersCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
-import { SSMClient, PutParameterCommand } from '@aws-sdk/client-ssm';
+import { PutSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 
-import { ssoIdpEntries, ssoLogicalSuffix, ssoSettingIds } from '../sso-config.js';
+import { ssoAppClientSecretName, ssoIdpEntries, ssoLogicalSuffix } from '../sso-config.js';
 
 /** Whether this deploy asks for any external IdP at all. */
 export function ssoConfigured(options?: { sandbox?: boolean }): boolean {
@@ -68,7 +68,10 @@ function isStackNotFound(error: unknown): boolean {
  * federation-client secret of every entry the stack already carries. Returns whether *all* entries were
  * served — `false` asks the caller for a second pass, which is how the deploy
  * that enables SSO, or adds an entry, gets its new client created and then
- * resolved.
+ * resolved. An entry whose client exists but whose `Secret` does not yet (a
+ * stack deployed before the secrets moved to Secrets Manager) also asks for
+ * the second pass: this pass's deploy creates the `Secret`, the next one
+ * fills it.
  *
  * The entries that already exist are resolved even when others are missing.
  * This is not an optimisation but a safety rule: `SSO_ISSUER_URL` is what
@@ -99,7 +102,8 @@ export async function resolveSso(
 
   const poolId = issuerUrl.slice(issuerUrl.lastIndexOf('/') + 1);
   const cognito = new CognitoIdentityProviderClient({});
-  const ssm = new SSMClient({});
+  const secretsManager = new SecretsManagerClient({});
+  let secretsPending = false;
   for (const { entry, clientId } of present) {
     const { UserPoolClient: client } = await cognito.send(
       new DescribeUserPoolClientCommand({ UserPoolId: poolId, ClientId: clientId }),
@@ -114,32 +118,22 @@ export async function resolveSso(
       );
     }
 
-    // The AppSetting parameter name: the block documents it as `/<fullId>`,
-    // which on a deployed stack is `/<stack>-<scope>-<id>`. Hardcoding the
-    // `sl-wiki` scope segment is accepted — it is as fixed as the AppSetting
-    // ids themselves, and a rename would already be a new parameter. A block
-    // update that changed the rule would break nothing visibly here — the
-    // deploy would succeed and write a parameter the runtime never reads, and
-    // the symptom would be federated sign-in failing for no stated reason. If
-    // SSO breaks right after an `@aws-cdk-blocks/*` update, check this name
-    // against the setting's `parameterName` first.
+    // The name is the block's default for the entry's `Secret`; synth checks
+    // that the stack creates a secret under exactly this name.
     //
     // Written on every SSO deploy, not only the first: the value is wholly
     // owned by the stack (nobody rotates it by hand), so rewriting keeps it
-    // correct across a client replacement. JSON-encoded because that is the
-    // format `AppSetting.get()` parses.
-    const ids = ssoSettingIds({ name: entry.providerName, primary: entry.primary });
-    const name = `/${stackName}-sl-wiki-${ids.clientSecret}`;
+    // correct across a client replacement. A plain string, because the
+    // `Secret` has no schema and the block reads its value as is.
+    const name = ssoAppClientSecretName({ name: entry.providerName, primary: entry.primary }, stackName);
     try {
-      await ssm.send(
-        new PutParameterCommand({
-          Name: name,
-          Value: JSON.stringify(secret),
-          Type: 'SecureString',
-          Overwrite: true,
-        }),
-      );
+      await secretsManager.send(new PutSecretValueCommand({ SecretId: name, SecretString: secret }));
     } catch (error) {
+      if (error instanceof Error && error.name === 'ResourceNotFoundException') {
+        console.log(`🔗 SSO client secret ${name} does not exist yet; the deploy creates it and the next pass fills it`);
+        secretsPending = true;
+        continue;
+      }
       // The id reaches the backend with the deploy and the secret through
       // this write, so a failure here leaves the backend holding a client id
       // whose stored secret is stale or missing. Every SSO deploy rewrites
@@ -171,8 +165,8 @@ export async function resolveSso(
   if ((process.env.SSO_GROUPS_CLAIM ?? '').trim() === '') {
     process.env.SSO_GROUPS_CLAIM = 'custom:groups';
   }
-  // Entries whose clients do not exist yet are the second pass's work.
-  return present.length === entries.length;
+  // Entries whose clients or secrets do not exist yet are the second pass's work.
+  return present.length === entries.length && !secretsPending;
 }
 
 /**
