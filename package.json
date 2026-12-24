@@ -37,16 +37,16 @@
     "vendorize": "blocks-vendorize"
   },
   "dependencies": {
-    "@aws-sdk/client-bedrock-runtime": "^3.1189.0",
-    "@aws-sdk/client-cognito-identity-provider": "^3.1189.0",
-    "@aws-sdk/client-s3": "^3.1189.0",
-    "@aws-sdk/client-s3vectors": "^3.1189.0",
-    "@cloudscape-design/components": "^3.0.1439",
-    "@cloudscape-design/design-tokens": "^3.0.120",
+    "@aws-sdk/client-bedrock-runtime": "^3.1196.0",
+    "@aws-sdk/client-cognito-identity-provider": "^3.1196.0",
+    "@aws-sdk/client-s3": "^3.1196.0",
+    "@aws-sdk/client-s3vectors": "^3.1196.0",
+    "@cloudscape-design/components": "^3.0.1441",
+    "@cloudscape-design/design-tokens": "^3.0.121",
     "@cloudscape-design/global-styles": "^1.0.73",
-    "@tanstack/query-async-storage-persister": "^5.108.7",
-    "@tanstack/react-query": "^5.108.7",
-    "@tanstack/react-query-persist-client": "^5.108.7",
+    "@tanstack/query-async-storage-persister": "^5.108.9",
+    "@tanstack/react-query": "^5.108.9",
+    "@tanstack/react-query-persist-client": "^5.108.9",
     "aws-cdk-blocks": "^1.0.1",
     "aws-jwt-verify": "^5.2.1",
     "cdk-blocks": "workspace:*",
@@ -60,19 +60,19 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@aws-sdk/client-cloudformation": "^3.1189.0",
-    "@aws-sdk/client-secrets-manager": "^3.1189.0",
+    "@aws-sdk/client-cloudformation": "^3.1196.0",
+    "@aws-sdk/client-secrets-manager": "^3.1196.0",
     "@types/node": "^24.19.5",
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.1",
-    "aws-cdk": "^2.1150.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "aws-cdk": "^2.1152.0",
     "aws-cdk-lib": "^2.279.0",
     "constructs": "^10.8.1",
     "esbuild": "^0.28.2",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.2"
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5"
   },
   "blocksTemplateVersion": "0.1.0"
 }
